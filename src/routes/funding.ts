@@ -14,6 +14,7 @@ type SSLValidationResponse = {
   tran_id?: string;
   amount?: string | number;
   currency?: string;
+  currency_type?: string;
 };
 
 type SSLSessionResponse = {
@@ -95,7 +96,8 @@ async function validateTransaction(
     data.tran_id !== tranId ||
     !Number.isFinite(receivedAmount) ||
     Math.abs(receivedAmount - expectedAmount) > 0.01 ||
-    data.currency !== "BDT"
+   data.currency !== "BDT" ||
+data.currency_type !== "BDT"
   ) {
     throw new AppError(
       400,
