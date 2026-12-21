@@ -81,7 +81,6 @@ if (env.nodeEnv !== "test") {
   app.use(morgan("dev"));
 }
 
-// Health check remains available for deployment monitoring.
 app.get("/api/health", (_req, res) => {
   res.json({
     status: "ok",
@@ -89,24 +88,16 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-// General API protection.
 app.use("/api", apiLimiter);
 
-// Authentication.
 app.use("/api/auth", authLimiter, authRoutes);
-
-// Application routes.
 app.use("/api/users", userRoutes);
 app.use("/api/donations", donationRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/funding", fundingRoutes);
-
-// Additional protection for resource-intensive/public endpoints.
-app.use("/api/funding", fundingRoutes);
 app.use("/api/chatbot", chatbotLimiter, chatbotRoutes);
 app.use("/api/contact", contactLimiter, contactRoutes);
 
-// 404 and centralized error handling.
 app.use(notFound);
 app.use(errorHandler);
 

@@ -37,10 +37,7 @@ function getString(value: unknown): string {
     : "";
 }
 
-function getCallbackValue(
-  req: Request,
-  key: string
-): string {
+function getCallbackValue(req: Request, key: string): string {
   const body =
     req.body && typeof req.body === "object"
       ? (req.body as Record<string, unknown>)
@@ -91,13 +88,13 @@ async function validateTransaction(
   }
 
   const receivedAmount = Number(data.amount);
+  const receivedCurrency = data.currency_type ?? data.currency;
 
   if (
     data.tran_id !== tranId ||
     !Number.isFinite(receivedAmount) ||
     Math.abs(receivedAmount - expectedAmount) > 0.01 ||
-   data.currency !== "BDT" ||
-data.currency_type !== "BDT"
+    receivedCurrency !== "BDT"
   ) {
     throw new AppError(
       400,
@@ -288,19 +285,12 @@ async function callback(
     return;
   }
 
-  // Never allow a failed or cancelled callback to overwrite
-  // an already paid transaction.
   if (fund.paymentStatus === "paid") {
-    if (status === "success" || status === "ipn") {
-      if (status === "ipn") {
-        res.status(200).send("Payment already validated.");
-      } else {
-        res.redirect(`${front}/funding?payment=success`);
-      }
-      return;
+    if (status === "ipn") {
+      res.status(200).send("Payment already validated.");
+    } else {
+      res.redirect(`${front}/funding?payment=success`);
     }
-
-    res.redirect(`${front}/funding?payment=success`);
     return;
   }
 
@@ -312,15 +302,8 @@ async function callback(
         throw new Error("Missing SSLCommerz validation ID.");
       }
 
-      await validateTransaction(
-        valId,
-        tranId,
-        fund.amount
-      );
+      await validateTransaction(valId, tranId, fund.amount);
 
-      // Atomic state transition: only pending payments
-      // can become paid. Repeated callbacks cannot overwrite
-      // the transaction or process it twice.
       const updatedFund = await Fund.findOneAndUpdate(
         {
           _id: fund._id,
@@ -340,9 +323,7 @@ async function callback(
         const latestFund = await Fund.findById(fund._id);
 
         if (latestFund?.paymentStatus !== "paid") {
-          throw new Error(
-            "Payment status could not be updated."
-          );
+          throw new Error("Payment status could not be updated.");
         }
       }
 
@@ -354,10 +335,7 @@ async function callback(
       res.redirect(`${front}/funding?payment=success`);
       return;
     } catch (error) {
-      console.error(
-        "SSLCommerz payment validation failed:",
-        error
-      );
+      console.error("SSLCommerz payment validation failed:", error);
 
       if (status === "ipn") {
         res.status(400).send("Payment validation failed.");
@@ -369,22 +347,8 @@ async function callback(
     }
   }
 
-  // Fail/cancel callbacks only affect pending transactions.
-  const finalStatus =
-    status === "fail" ? "failed" : "cancelled";
-
-  await Fund.findOneAndUpdate(
-    {
-      _id: fund._id,
-      paymentStatus: "pending",
-    },
-    {
-      $set: {
-        paymentStatus: finalStatus,
-      },
-    }
-  );
-
+  // Unverified fail/cancel callbacks must not change payment records.
+  // Keep pending transactions for later reconciliation or verified IPN.
   res.redirect(
     `${front}/funding?payment=${
       status === "fail" ? "failed" : "cancelled"
