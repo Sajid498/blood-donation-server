@@ -1,5 +1,6 @@
 
 import { Router } from "express";
+import { isValidObjectId } from "mongoose";
 import { z } from "zod";
 import { Donation } from "../models/Donation";
 import { requireAuth, allowRoles } from "../middleware/auth";
@@ -19,17 +20,41 @@ const groups = [
   "O-",
 ] as const;
 
+const validDate = (value: string): boolean => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+};
+
 const createSchema = z.object({
-  recipientName: z.string().min(2).max(100),
-  recipientDistrict: z.string().min(2),
-  recipientUpazila: z.string().min(2),
-  hospitalName: z.string().min(2),
-  fullAddress: z.string().min(4),
+  recipientName: z.string().trim().min(2).max(100),
+  recipientDistrict: z.string().trim().min(2).max(100),
+  recipientUpazila: z.string().trim().min(2).max(100),
+  hospitalName: z.string().trim().min(2).max(150),
+  fullAddress: z.string().trim().min(4).max(500),
   bloodGroup: z.enum(groups),
-  donationDate: z.string().min(8),
-  donationTime: z.string().min(3),
-  requestMessage: z.string().min(5).max(1500),
+  donationDate: z.string().refine(validDate, "Enter a valid donation date."),
+  donationTime: z.string().regex(
+    /^([01]\d|2[0-3]):[0-5]\d$/,
+    "Enter a valid time in HH:mm format."
+  ),
+  requestMessage: z.string().trim().min(5).max(1500),
 });
+
+const validateId = (id: string | string[]): string => {
+  if (typeof id !== "string" || !isValidObjectId(id)) {
+    throw new AppError(400, "Invalid donation request ID.");
+  }
+
+  return id;
+};
 
 // Public users can see pending requests only.
 router.get(
@@ -48,7 +73,11 @@ router.get(
   "/mine",
   requireAuth,
   asyncHandler(async (req, res) => {
-    const limit = Math.min(Number(req.query.limit) || 0, 100);
+    const requestedLimit = Number(req.query.limit);
+    const limit =
+      Number.isFinite(requestedLimit) && requestedLimit > 0
+        ? Math.min(Math.floor(requestedLimit), 100)
+        : 0;
 
     let query = Donation.find({ requester: req.user!._id }).sort({
       createdAt: -1,
@@ -90,7 +119,7 @@ router.post(
 
     const request = await Donation.create({
       ...parsed.data,
-      donationDate: new Date(parsed.data.donationDate),
+      donationDate: new Date(`${parsed.data.donationDate}T00:00:00.000Z`),
       requester: req.user!._id,
       requesterName: req.user!.name,
       requesterEmail: req.user!.email,
@@ -106,6 +135,8 @@ router.get(
   "/:id",
   requireAuth,
   asyncHandler(async (req, res) => {
+   const requestId = validateId(req.params.id);
+
     const request = await Donation.findById(req.params.id);
 
     if (!request) {
@@ -130,6 +161,8 @@ router.post(
   requireAuth,
   allowRoles("donor"),
   asyncHandler(async (req, res) => {
+const requestId = validateId(req.params.id);
+
     const request = await Donation.findOneAndUpdate(
       {
         _id: req.params.id,
@@ -137,12 +170,14 @@ router.post(
         requester: { $ne: req.user!._id },
       },
       {
-        status: "inprogress",
-        donor: req.user!._id,
-        donorName: req.user!.name,
-        donorEmail: req.user!.email,
+        $set: {
+          status: "inprogress",
+          donor: req.user!._id,
+          donorName: req.user!.name,
+          donorEmail: req.user!.email,
+        },
       },
-      { new: true }
+      { new: true, runValidators: true }
     );
 
     if (!request) {
@@ -161,6 +196,8 @@ router.patch(
   "/:id",
   requireAuth,
   asyncHandler(async (req, res) => {
+const requestId = validateId(req.params.id);
+
     const parsed = createSchema.safeParse(req.body);
 
     if (!parsed.success) {
@@ -173,11 +210,10 @@ router.patch(
       throw new AppError(404, "Donation request not found.");
     }
 
-    const canManage =
-      req.user!.role === "admin" ||
-      String(request.requester) === String(req.user!._id);
+    const isAdmin = req.user!.role === "admin";
+    const isOwner = String(request.requester) === String(req.user!._id);
 
-    if (!canManage || req.user!.role === "volunteer") {
+    if (!isAdmin && !isOwner) {
       throw new AppError(403, "You cannot edit this request.");
     }
 
@@ -186,7 +222,7 @@ router.patch(
     }
 
     Object.assign(request, parsed.data, {
-      donationDate: new Date(parsed.data.donationDate),
+      donationDate: new Date(`${parsed.data.donationDate}T00:00:00.000Z`),
     });
 
     await request.save();
@@ -200,6 +236,8 @@ router.patch(
   "/:id/status",
   requireAuth,
   asyncHandler(async (req, res) => {
+const requestId = validateId(req.params.id);
+
     const statusSchema = z.object({
       status: z.enum(["done", "canceled"]),
     });
@@ -216,9 +254,7 @@ router.patch(
       throw new AppError(404, "Donation request not found.");
     }
 
-    const isOwner =
-      String(request.requester) === String(req.user!._id);
-
+    const isOwner = String(request.requester) === String(req.user!._id);
     const isStaff = ["admin", "volunteer"].includes(req.user!.role);
 
     if (!isOwner && !isStaff) {
@@ -232,11 +268,26 @@ router.patch(
       );
     }
 
-    request.status = parsed.data.status;
+    // Atomic update prevents conflicting status changes.
+    const updatedRequest = await Donation.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        status: "inprogress",
+      },
+      {
+        $set: { status: parsed.data.status },
+      },
+      { new: true, runValidators: true }
+    );
 
-    await request.save();
+    if (!updatedRequest) {
+      throw new AppError(
+        409,
+        "This request has already been updated by another user."
+      );
+    }
 
-    res.json({ request });
+    res.json({ request: updatedRequest });
   })
 );
 
@@ -245,21 +296,19 @@ router.delete(
   "/:id",
   requireAuth,
   asyncHandler(async (req, res) => {
+    const requestId = validateId(req.params.id);
+
     const request = await Donation.findById(req.params.id);
 
     if (!request) {
       throw new AppError(404, "Donation request not found.");
     }
 
-    if (
-      req.user!.role !== "admin" &&
-      String(request.requester) !== String(req.user!._id)
-    ) {
-      throw new AppError(403, "You cannot delete this request.");
-    }
+    const isAdmin = req.user!.role === "admin";
+    const isOwner = String(request.requester) === String(req.user!._id);
 
-    if (req.user!.role === "volunteer") {
-      throw new AppError(403, "Volunteers cannot delete requests.");
+    if (!isAdmin && !isOwner) {
+      throw new AppError(403, "You cannot delete this request.");
     }
 
     if (request.status !== "pending") {
