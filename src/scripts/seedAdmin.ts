@@ -1,3 +1,72 @@
-import {connectDB} from "../config/db";import {env} from "../config/env";import {User} from "../models/User";import bcrypt from "bcryptjs";
-async function main(){await connectDB();const email=(process.env.ADMIN_EMAIL||"").toLowerCase();const password=process.env.ADMIN_PASSWORD||"";if(!email||!password||password.length<12)throw new Error("Set ADMIN_EMAIL and an ADMIN_PASSWORD of at least 12 characters.");const existing=await User.findOne({email});if(existing){existing.role="admin";existing.status="active";existing.passwordHash=await bcrypt.hash(password,12);await existing.save();console.log("Existing account promoted to admin and password updated.");}else{await User.create({name:process.env.ADMIN_NAME||"Project Administrator",email,passwordHash:await bcrypt.hash(password,12),bloodGroup:"O+",district:"Dhaka",upazila:"Dhamrai",role:"admin",status:"active"});console.log("Admin account created.");}await process.exit(0);}
-main().catch(e=>{console.error(e);process.exit(1);});
+
+import mongoose from "mongoose";
+import bcrypt from "bcryptjs";
+
+import { connectDB } from "../config/db";
+import { User } from "../models/User";
+
+async function main(): Promise<void> {
+  const email = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+  const password = process.env.ADMIN_PASSWORD || "";
+  const name = (process.env.ADMIN_NAME || "Project Administrator").trim();
+
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error("Please configure a valid ADMIN_EMAIL.");
+  }
+
+  if (password.length < 12) {
+    throw new Error(
+      "ADMIN_PASSWORD must contain at least 12 characters."
+    );
+  }
+
+  if (name.length < 2 || name.length > 80) {
+    throw new Error("ADMIN_NAME must contain 2–80 characters.");
+  }
+
+  await connectDB();
+
+  const existingUser = await User.findOne({ email }).select("+passwordHash");
+
+  if (existingUser) {
+    if (existingUser.role === "admin") {
+      console.log(
+        "An administrator with this email already exists. No changes made."
+      );
+      return;
+    }
+
+    throw new Error(
+      "This email already belongs to a non-admin account. " +
+      "No account, role, or password was changed. " +
+      "Use a different ADMIN_EMAIL or handle promotion through a controlled process."
+    );
+  }
+
+  const passwordHash = await bcrypt.hash(password, 12);
+
+  await User.create({
+    name,
+    email,
+    passwordHash,
+    bloodGroup: "O+",
+    district: "Dhaka",
+    upazila: "Dhamrai",
+    role: "admin",
+    status: "active",
+  });
+
+  console.log("Administrator account created successfully.");
+}
+
+main()
+  .catch((error: unknown) => {
+    console.error("Admin seeding failed:", error);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    await mongoose.disconnect().catch((error: unknown) => {
+      console.error("MongoDB disconnection failed:", error);
+      process.exitCode = 1;
+    });
+  });
