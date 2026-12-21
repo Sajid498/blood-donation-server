@@ -29,7 +29,15 @@ const searchSchema = z.object({
 
 const profileSchema = z.object({
   name: z.string().trim().min(2).max(90),
-  avatar: z.string().trim().url().optional().or(z.literal("")),
+  avatar: z
+    .string()
+    .trim()
+    .url()
+    .refine((value) => value.startsWith("https://"), {
+      message: "Avatar must use a secure HTTPS URL.",
+    })
+    .optional()
+    .or(z.literal("")),
   bloodGroup: z.enum(bloodGroups),
   district: z.string().trim().min(2).max(100),
   upazila: z.string().trim().min(2).max(100),
@@ -40,8 +48,19 @@ const userUpdateSchema = z
     status: z.enum(["active", "blocked"]).optional(),
     role: z.enum(["donor", "volunteer", "admin"]).optional(),
   })
-  .refine((data) => Object.keys(data).length > 0);
+  .refine((data) => Object.keys(data).length > 0, {
+    message: "At least one update field is required.",
+  });
 
+const validateUserId = (id: string | string[]): Types.ObjectId => {
+  if (typeof id !== "string" || !Types.ObjectId.isValid(id)) {
+    throw new AppError(400, "Invalid user ID.");
+  }
+
+  return new Types.ObjectId(id);
+};
+
+// Public search returns active donors only.
 router.get(
   "/search",
   asyncHandler(async (req, res) => {
@@ -62,12 +81,16 @@ router.get(
       bloodGroup,
       district,
       upazila,
-    }).select("name avatar bloodGroup district upazila");
+    })
+      .select("name avatar bloodGroup district upazila")
+      .limit(100)
+      .lean();
 
     res.json({ donors });
   })
 );
 
+// Only admins can view all users.
 router.get(
   "/",
   requireAuth,
@@ -75,12 +98,15 @@ router.get(
   asyncHandler(async (_req, res) => {
     const users = await User.find()
       .select("-passwordHash")
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .limit(500)
+      .lean();
 
     res.json({ users });
   })
 );
 
+// Authenticated users can update their own profile.
 router.patch(
   "/me",
   requireAuth,
@@ -93,7 +119,7 @@ router.patch(
 
     const user = await User.findByIdAndUpdate(
       req.user!._id,
-      parsed.data,
+      { $set: parsed.data },
       {
         new: true,
         runValidators: true,
@@ -108,16 +134,13 @@ router.patch(
   })
 );
 
+// Only admins can change another user's role or account status.
 router.patch(
   "/:id",
   requireAuth,
   allowRoles("admin"),
   asyncHandler(async (req, res) => {
-    const userId = req.params.id;
-
-    if (typeof userId !== "string" || !Types.ObjectId.isValid(userId)) {
-      throw new AppError(400, "Invalid user ID.");
-    }
+    const userId = validateUserId(req.params.id);
 
     const parsed = userUpdateSchema.safeParse(req.body);
 
@@ -125,7 +148,7 @@ router.patch(
       throw new AppError(400, "Provide a valid role or status.");
     }
 
-    if (String(req.user!._id) === userId) {
+    if (userId.equals(req.user!._id)) {
       throw new AppError(
         400,
         "You cannot change your own role or status."
@@ -134,7 +157,7 @@ router.patch(
 
     const user = await User.findByIdAndUpdate(
       userId,
-      parsed.data,
+      { $set: parsed.data },
       {
         new: true,
         runValidators: true,
