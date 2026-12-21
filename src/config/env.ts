@@ -3,7 +3,12 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-const required = ["MONGODB_URI", "JWT_SECRET"] as const;
+const required = [
+  "MONGODB_URI",
+  "JWT_SECRET",
+  "STRIPE_SECRET_KEY",
+  "STRIPE_WEBHOOK_SECRET",
+] as const;
 
 for (const key of required) {
   if (!process.env[key]?.trim()) {
@@ -15,6 +20,18 @@ const jwtSecret = process.env.JWT_SECRET!;
 
 if (jwtSecret.length < 32) {
   throw new Error("JWT_SECRET must be at least 32 characters.");
+}
+
+const stripeSecretKey = process.env.STRIPE_SECRET_KEY!.trim();
+const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET!.trim();
+
+// This project intentionally uses Stripe Test Mode only.
+if (!stripeSecretKey.startsWith("sk_test_")) {
+  throw new Error("STRIPE_SECRET_KEY must be a Stripe Test Mode secret key.");
+}
+
+if (!stripeWebhookSecret.startsWith("whsec_")) {
+  throw new Error("STRIPE_WEBHOOK_SECRET is invalid.");
 }
 
 const port = Number(process.env.PORT || 5000);
@@ -50,10 +67,7 @@ const clientOrigins = clientUrl.split(",").map((origin) => {
   try {
     const parsed = new URL(trimmed);
 
-    if (
-      nodeEnv === "production" &&
-      parsed.protocol !== "https:"
-    ) {
+    if (nodeEnv === "production" && parsed.protocol !== "https:") {
       throw new Error("Production client origins must use HTTPS.");
     }
 
@@ -63,13 +77,33 @@ const clientOrigins = clientUrl.split(",").map((origin) => {
   }
 });
 
+const frontendUrl = (
+  process.env.FRONTEND_URL || clientOrigins[0]
+).replace(/\/+$/, "");
+
+try {
+  const parsedFrontendUrl = new URL(frontendUrl);
+
+  if (
+    nodeEnv === "production" &&
+    parsedFrontendUrl.protocol !== "https:"
+  ) {
+    throw new Error("Production FRONTEND_URL must use HTTPS.");
+  }
+} catch {
+  throw new Error("FRONTEND_URL must be a valid URL.");
+}
+
 export const env = {
   port,
   clientUrl: clientOrigins.join(","),
+  frontendUrl,
   mongoUri: process.env.MONGODB_URI!,
   jwtSecret,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || "7d",
   cookieSameSite: cookieSameSite as "lax" | "none" | "strict",
   cookieSecure,
   nodeEnv,
+  stripeSecretKey,
+  stripeWebhookSecret,
 };

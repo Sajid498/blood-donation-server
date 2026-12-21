@@ -13,6 +13,8 @@ export interface IFund extends Document {
   amount: number;
   currency: "BDT";
   tranId: string;
+  stripeSessionId?: string;
+  stripePaymentIntentId?: string;
   paymentStatus: PaymentStatus;
   createdAt: Date;
   updatedAt: Date;
@@ -60,6 +62,18 @@ const fundSchema = new Schema<IFund>(
       trim: true,
       minlength: 5,
       maxlength: 100,
+    },
+
+    stripeSessionId: {
+      type: String,
+      unique: true,
+      sparse: true,
+      trim: true,
+    },
+
+    stripePaymentIntentId: {
+      type: String,
+      trim: true,
     },
 
     paymentStatus: {

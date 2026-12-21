@@ -13,7 +13,7 @@ import authRoutes from "./routes/auth";
 import userRoutes from "./routes/users";
 import donationRoutes from "./routes/donations";
 import dashboardRoutes from "./routes/dashboard";
-import fundingRoutes from "./routes/funding";
+import fundingRoutes, { stripeWebhookHandler } from "./routes/funding";
 import chatbotRoutes from "./routes/chatbot";
 import contactRoutes from "./routes/contact";
 
@@ -73,6 +73,15 @@ app.use(
   })
 );
 
+// Stripe needs the untouched request body for signature verification.
+// This route MUST remain before express.json().
+app.post(
+  "/api/funding/webhook",
+  express.raw({ type: "application/json" }),
+  stripeWebhookHandler
+);
+
+// Normal API request parsers.
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: false, limit: "1mb" }));
 app.use(cookieParser());

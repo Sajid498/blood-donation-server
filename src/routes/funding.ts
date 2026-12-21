@@ -1,7 +1,9 @@
 
 import { randomUUID } from "crypto";
 import { Router, Request, Response } from "express";
+import Stripe from "stripe";
 
+import { env } from "../config/env";
 import { requireAuth } from "../middleware/auth";
 import { asyncHandler } from "../utils/asyncHandler";
 import { Fund } from "../models/Fund";
@@ -9,98 +11,19 @@ import { AppError } from "../utils/errors";
 
 const router = Router();
 
-type SSLValidationResponse = {
-  status?: string;
-  tran_id?: string;
-  amount?: string | number;
-  currency?: string;
-  currency_type?: string;
-};
+const stripe = new Stripe(env.stripeSecretKey);
 
-type SSLSessionResponse = {
-  status?: string;
-  GatewayPageURL?: string;
-  failedreason?: string;
-};
+const MIN_AMOUNT = 100;
+const MAX_AMOUNT = 100000;
 
-type CallbackStatus = "success" | "fail" | "cancel" | "ipn";
+function getPaymentIntentId(
+  paymentIntent: string | Stripe.PaymentIntent | null
+): string | undefined {
+  if (!paymentIntent) return undefined;
 
-function gateway(): string {
-  return process.env.SSL_IS_LIVE === "true"
-    ? "https://securepay.sslcommerz.com"
-    : "https://sandbox.sslcommerz.com";
-}
-
-function getString(value: unknown): string {
-  return typeof value === "string" || typeof value === "number"
-    ? String(value).trim()
-    : "";
-}
-
-function getCallbackValue(req: Request, key: string): string {
-  const body =
-    req.body && typeof req.body === "object"
-      ? (req.body as Record<string, unknown>)
-      : {};
-
-  const queryValue = req.query[key];
-
-  return getString(body[key] ?? queryValue);
-}
-
-async function validateTransaction(
-  valId: string,
-  tranId: string,
-  expectedAmount: number
-): Promise<void> {
-  const storeId = process.env.SSL_STORE_ID;
-  const storePassword = process.env.SSL_STORE_PASSWORD;
-
-  if (!storeId || !storePassword) {
-    throw new AppError(503, "SSLCommerz is not configured.");
-  }
-
-  const url = new URL(
-    "/validator/api/validationserverAPI.php",
-    gateway()
-  );
-
-  url.searchParams.set("val_id", valId);
-  url.searchParams.set("store_id", storeId);
-  url.searchParams.set("store_passwd", storePassword);
-  url.searchParams.set("format", "json");
-
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(15000),
-  });
-
-  if (!response.ok) {
-    throw new AppError(
-      502,
-      "Could not validate payment with SSLCommerz."
-    );
-  }
-
-  const data = (await response.json()) as SSLValidationResponse;
-
-  if (data.status !== "VALID" && data.status !== "VALIDATED") {
-    throw new AppError(400, "Payment has not been validated.");
-  }
-
-  const receivedAmount = Number(data.amount);
-  const receivedCurrency = data.currency_type ?? data.currency;
-
-  if (
-    data.tran_id !== tranId ||
-    !Number.isFinite(receivedAmount) ||
-    Math.abs(receivedAmount - expectedAmount) > 0.01 ||
-    receivedCurrency !== "BDT"
-  ) {
-    throw new AppError(
-      400,
-      "Payment validation details do not match."
-    );
-  }
+  return typeof paymentIntent === "string"
+    ? paymentIntent
+    : paymentIntent.id;
 }
 
 // Authenticated funding history.
@@ -119,56 +42,27 @@ router.get(
   })
 );
 
-// Start an SSLCommerz checkout session.
+// Start a Stripe Checkout Session.
 router.post(
   "/checkout",
   requireAuth,
   asyncHandler(async (req, res) => {
     const amount = Number(req.body?.amount);
-    const phone = String(req.body?.phone || "").trim();
 
     if (
-      !Number.isFinite(amount) ||
-      amount < 100 ||
-      amount > 100000 ||
-      Math.round(amount * 100) !== amount * 100
+      !Number.isInteger(amount) ||
+      amount < MIN_AMOUNT ||
+      amount > MAX_AMOUNT
     ) {
       throw new AppError(
         400,
-        "Funding amount must be between BDT 100 and BDT 100,000, with up to two decimal places."
-      );
-    }
-
-    if (!/^01[3-9]\d{8}$/.test(phone)) {
-      throw new AppError(
-        400,
-        "Enter a valid 11-digit Bangladesh mobile number."
-      );
-    }
-
-    const storeId = process.env.SSL_STORE_ID;
-    const storePassword = process.env.SSL_STORE_PASSWORD;
-
-    if (!storeId || !storePassword) {
-      throw new AppError(
-        503,
-        "SSLCommerz is not configured. Add your sandbox credentials to the server environment."
+        `Funding amount must be a whole number between BDT ${MIN_AMOUNT} and BDT ${MAX_AMOUNT}.`
       );
     }
 
     const tranId = `LIFE-${randomUUID()}`;
 
-    const apiBase = (
-      process.env.PUBLIC_API_URL ||
-      `http://localhost:${process.env.PORT || 5000}`
-    ).replace(/\/+$/, "");
-
-    const front = (
-      process.env.FRONTEND_URL ||
-      "http://localhost:3000"
-    ).replace(/\/+$/, "");
-
-    await Fund.create({
+    const fund = await Fund.create({
       user: req.user!._id,
       name: req.user!.name,
       amount,
@@ -177,70 +71,69 @@ router.post(
       paymentStatus: "pending",
     });
 
-    const params = new URLSearchParams({
-      store_id: storeId,
-      store_passwd: storePassword,
-      total_amount: amount.toFixed(2),
-      currency: "BDT",
-      tran_id: tranId,
-
-      success_url: `${apiBase}/api/funding/success`,
-      fail_url: `${apiBase}/api/funding/fail`,
-      cancel_url: `${apiBase}/api/funding/cancel`,
-      ipn_url: `${apiBase}/api/funding/ipn`,
-
-      shipping_method: "NO",
-      product_name: "Lifeline community contribution",
-      product_category: "Donation",
-      product_profile: "non-physical-goods",
-
-      cus_name: req.user!.name,
-      cus_email: req.user!.email,
-      cus_add1: `${req.user!.upazila}, ${req.user!.district}`,
-      cus_city: req.user!.district,
-      cus_state: req.user!.district,
-      cus_country: "Bangladesh",
-      cus_phone: phone,
-
-      value_a: String(req.user!._id),
-      value_b: front,
-    });
-
     try {
-      const response = await fetch(
-        `${gateway()}/gwprocess/v4/api.php`,
+      const session = await stripe.checkout.sessions.create(
         {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
+          mode: "payment",
+
+          line_items: [
+            {
+              quantity: 1,
+              price_data: {
+                currency: "bdt",
+                unit_amount: Math.round(amount * 100),
+                product_data: {
+                  name: "Lifeline Community Contribution",
+                  description: "Support blood donation awareness and coordination.",
+                },
+              },
+            },
+          ],
+
+          customer_email: req.user!.email,
+
+          client_reference_id: String(fund._id),
+
+          metadata: {
+            fundId: String(fund._id),
+            userId: String(req.user!._id),
+            tranId,
           },
-          body: params,
-          signal: AbortSignal.timeout(15000),
+
+          payment_intent_data: {
+            metadata: {
+              fundId: String(fund._id),
+              userId: String(req.user!._id),
+              tranId,
+            },
+          },
+
+          success_url:
+            `${env.frontendUrl}/funding?payment=success&session_id={CHECKOUT_SESSION_ID}`,
+
+          cancel_url:
+            `${env.frontendUrl}/funding?payment=cancelled`,
+        },
+        {
+          idempotencyKey: tranId,
         }
       );
 
-      if (!response.ok) {
-        throw new Error("SSLCommerz session request failed.");
+      if (!session.url) {
+        throw new Error("Stripe did not return a Checkout URL.");
       }
 
-      const data = (await response.json()) as SSLSessionResponse;
+      await Fund.findByIdAndUpdate(fund._id, {
+        $set: {
+          stripeSessionId: session.id,
+        },
+      });
 
-      if (
-        data.status !== "SUCCESS" ||
-        !data.GatewayPageURL ||
-        !data.GatewayPageURL.startsWith("https://")
-      ) {
-        throw new Error(
-          data.failedreason ||
-            "SSLCommerz could not start the payment session."
-        );
-      }
-
-      res.json({ url: data.GatewayPageURL });
+      res.json({ url: session.url });
     } catch (error) {
       await Fund.findOneAndUpdate(
         {
-          tranId,
+          _id: fund._id,
           paymentStatus: "pending",
         },
         {
@@ -250,7 +143,7 @@ router.post(
         }
       );
 
-      console.error("SSLCommerz checkout error:", error);
+      console.error("Stripe Checkout creation failed:", error);
 
       throw new AppError(
         502,
@@ -260,129 +153,139 @@ router.post(
   })
 );
 
-// Handle SSLCommerz callbacks safely.
-async function callback(
+// Stripe webhook. This handler must receive the original raw request body.
+export async function stripeWebhookHandler(
   req: Request,
-  res: Response,
-  status: CallbackStatus
+  res: Response
 ): Promise<void> {
-  const tranId = getCallbackValue(req, "tran_id");
+  const signature = req.headers["stripe-signature"];
 
-  const front = (
-    process.env.FRONTEND_URL ||
-    "http://localhost:3000"
-  ).replace(/\/+$/, "");
-
-  if (!tranId) {
-    res.redirect(`${front}/funding?payment=not-found`);
+  if (typeof signature !== "string") {
+    res.status(400).json({ message: "Missing Stripe signature." });
     return;
   }
 
-  const fund = await Fund.findOne({ tranId });
-
-  if (!fund) {
-    res.redirect(`${front}/funding?payment=not-found`);
+  if (!Buffer.isBuffer(req.body)) {
+    res.status(400).json({ message: "Invalid webhook request body." });
     return;
   }
 
-  if (fund.paymentStatus === "paid") {
-    if (status === "ipn") {
-      res.status(200).send("Payment already validated.");
-    } else {
-      res.redirect(`${front}/funding?payment=success`);
-    }
+  let event: Stripe.Event;
+
+  try {
+    event = stripe.webhooks.constructEvent(
+      req.body,
+      signature,
+      env.stripeWebhookSecret
+    );
+  } catch (error) {
+    console.error(
+      "Stripe webhook signature verification failed:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
+
+    res.status(400).json({ message: "Invalid Stripe webhook signature." });
     return;
   }
 
-  if (status === "success" || status === "ipn") {
-    try {
-      const valId = getCallbackValue(req, "val_id");
+  try {
+    if (event.type === "checkout.session.completed") {
+      const session = event.data.object as Stripe.Checkout.Session;
 
-      if (!valId) {
-        throw new Error("Missing SSLCommerz validation ID.");
+      if (session.payment_status !== "paid") {
+        res.status(200).json({ received: true });
+        return;
       }
 
-      await validateTransaction(valId, tranId, fund.amount);
+      const fundId = session.metadata?.fundId;
+      const tranId = session.metadata?.tranId;
 
-      const updatedFund = await Fund.findOneAndUpdate(
+      if (
+        !fundId ||
+        !tranId ||
+        session.currency !== "bdt" ||
+        !Number.isInteger(session.amount_total)
+      ) {
+        res.status(400).json({ message: "Invalid payment metadata." });
+        return;
+      }
+
+      const fund = await Fund.findOne({
+        _id: fundId,
+        tranId,
+        stripeSessionId: session.id,
+      });
+
+      if (!fund) {
+        console.error("Stripe payment has no matching funding record:", session.id);
+        res.status(400).json({ message: "Funding record not found." });
+        return;
+      }
+
+      const expectedAmount = Math.round(fund.amount * 100);
+
+      if (session.amount_total !== expectedAmount) {
+        console.error("Stripe payment amount mismatch:", session.id);
+        res.status(400).json({ message: "Payment amount mismatch." });
+        return;
+      }
+
+      if (fund.paymentStatus !== "paid") {
+        await Fund.findOneAndUpdate(
+          {
+            _id: fund._id,
+            paymentStatus: "pending",
+          },
+          {
+            $set: {
+              paymentStatus: "paid",
+              stripePaymentIntentId:
+                getPaymentIntentId(session.payment_intent),
+            },
+          }
+        );
+      }
+    }
+
+    if (event.type === "checkout.session.expired") {
+      const session = event.data.object as Stripe.Checkout.Session;
+
+      await Fund.findOneAndUpdate(
         {
-          _id: fund._id,
+          stripeSessionId: session.id,
           paymentStatus: "pending",
         },
         {
           $set: {
-            paymentStatus: "paid",
+            paymentStatus: "cancelled",
           },
-        },
-        {
-          new: true,
         }
       );
-
-      if (!updatedFund) {
-        const latestFund = await Fund.findById(fund._id);
-
-        if (latestFund?.paymentStatus !== "paid") {
-          throw new Error("Payment status could not be updated.");
-        }
-      }
-
-      if (status === "ipn") {
-        res.status(200).send("IPN validated.");
-        return;
-      }
-
-      res.redirect(`${front}/funding?payment=success`);
-      return;
-    } catch (error) {
-      console.error("SSLCommerz payment validation failed:", error);
-
-      if (status === "ipn") {
-        res.status(400).send("Payment validation failed.");
-        return;
-      }
-
-      res.redirect(`${front}/funding?payment=failed`);
-      return;
     }
+
+    if (event.type === "checkout.session.async_payment_failed") {
+      const session = event.data.object as Stripe.Checkout.Session;
+
+      await Fund.findOneAndUpdate(
+        {
+          stripeSessionId: session.id,
+          paymentStatus: "pending",
+        },
+        {
+          $set: {
+            paymentStatus: "failed",
+          },
+        }
+      );
+    }
+
+    res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Stripe webhook processing failed:", error);
+
+    // A non-2xx response allows Stripe to retry delivery.
+    res.status(500).json({ message: "Webhook processing failed." });
   }
-
-  // Unverified fail/cancel callbacks must not change payment records.
-  // Keep pending transactions for later reconciliation or verified IPN.
-  res.redirect(
-    `${front}/funding?payment=${
-      status === "fail" ? "failed" : "cancelled"
-    }`
-  );
 }
-
-// SSLCommerz sends payment callbacks using POST.
-router.post(
-  "/success",
-  asyncHandler(async (req, res) => {
-    await callback(req, res, "success");
-  })
-);
-
-router.post(
-  "/fail",
-  asyncHandler(async (req, res) => {
-    await callback(req, res, "fail");
-  })
-);
-
-router.post(
-  "/cancel",
-  asyncHandler(async (req, res) => {
-    await callback(req, res, "cancel");
-  })
-);
-
-router.post(
-  "/ipn",
-  asyncHandler(async (req, res) => {
-    await callback(req, res, "ipn");
-  })
-);
 
 export default router;
