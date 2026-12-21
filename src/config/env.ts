@@ -25,7 +25,6 @@ if (jwtSecret.length < 32) {
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY!.trim();
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET!.trim();
 
-// This project intentionally uses Stripe Test Mode only.
 if (!stripeSecretKey.startsWith("sk_test_")) {
   throw new Error("STRIPE_SECRET_KEY must be a Stripe Test Mode secret key.");
 }
@@ -33,6 +32,10 @@ if (!stripeSecretKey.startsWith("sk_test_")) {
 if (!stripeWebhookSecret.startsWith("whsec_")) {
   throw new Error("STRIPE_WEBHOOK_SECRET is invalid.");
 }
+
+const geminiApiKey = process.env.GEMINI_API_KEY?.trim() || undefined;
+const geminiModel =
+  process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
 
 const port = Number(process.env.PORT || 5000);
 
@@ -106,4 +109,6 @@ export const env = {
   nodeEnv,
   stripeSecretKey,
   stripeWebhookSecret,
+  geminiApiKey,
+  geminiModel,
 };

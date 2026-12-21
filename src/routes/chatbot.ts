@@ -1,6 +1,8 @@
 
+import { GoogleGenAI } from "@google/genai";
 import { Router } from "express";
 
+import { env } from "../config/env";
 import { asyncHandler } from "../utils/asyncHandler";
 import { AppError } from "../utils/errors";
 
@@ -9,17 +11,6 @@ const router = Router();
 type KnowledgeEntry = {
   keys: string[];
   answer: string;
-};
-
-type OpenAIResponse = {
-  choices?: Array<{
-    message?: {
-      content?: string | null;
-    };
-  }>;
-  error?: {
-    message?: string;
-  };
 };
 
 const knowledge: KnowledgeEntry[] = [
@@ -51,15 +42,23 @@ const knowledge: KnowledgeEntry[] = [
 ];
 
 const SYSTEM_PROMPT =
-  "You are a cautious blood donation information assistant. " +
-  "Answer only general educational questions about donor eligibility, preparation, " +
-  "the donation process, and aftercare. Never diagnose, prescribe, or determine " +
-  "personal eligibility. Encourage professional screening. Always end by saying " +
-  "to consult a healthcare professional for personal medical advice.";
+  "You are Lifeline, a cautious blood donation information assistant. " +
+  "Answer only general educational questions about blood donation, donor eligibility, " +
+  "preparation, donation procedures, blood groups, and aftercare. " +
+  "Do not diagnose diseases, prescribe medication, determine personal eligibility, " +
+  "or make individual transfusion compatibility decisions. " +
+  "If a question is outside these topics, politely explain your scope. " +
+  "Use clear, friendly language. Never invent medical facts. " +
+  "Encourage users to consult qualified blood-bank staff for screening and " +
+  "a healthcare professional for personal medical advice.";
 
 const DISCLAIMER =
   "Please consult a healthcare professional or qualified blood-bank staff " +
   "for personal medical advice and eligibility decisions.";
+
+const gemini = env.geminiApiKey
+  ? new GoogleGenAI({ apiKey: env.geminiApiKey })
+  : null;
 
 function getLocalAnswer(question: string): string | undefined {
   const normalizedQuestion = question.toLowerCase();
@@ -69,52 +68,33 @@ function getLocalAnswer(question: string): string | undefined {
   )?.answer;
 }
 
-async function getAIAnswer(question: string): Promise<string | undefined> {
-  const apiKey = process.env.OPENAI_API_KEY;
-
-  if (!apiKey) {
+async function getAIAnswer(
+  question: string
+): Promise<string | undefined> {
+  if (!gemini) {
     return undefined;
   }
 
   try {
-    const response = await fetch(
-      "https://api.openai.com/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-          temperature: 0.3,
-          messages: [
-            {
-              role: "system",
-              content: SYSTEM_PROMPT,
-            },
-            {
-              role: "user",
-              content: question,
-            },
-          ],
-        }),
-        signal: AbortSignal.timeout(15000),
-      }
-    );
+    const response = await gemini.models.generateContent({
+      model: env.geminiModel,
+      contents: question,
+      config: {
+        systemInstruction: SYSTEM_PROMPT,
+        temperature: 0.3,
+        maxOutputTokens: 500,
+      },
+    });
 
-    if (!response.ok) {
-      console.error("OpenAI request failed:", response.status);
-      return undefined;
-    }
-
-    const data = (await response.json()) as OpenAIResponse;
-
-    const answer = data.choices?.[0]?.message?.content?.trim();
+    const answer = response.text?.trim();
 
     return answer || undefined;
   } catch (error) {
-    console.error("Chat provider unavailable:", error);
+    console.error(
+      "Gemini request failed:",
+      error instanceof Error ? error.message : "Unknown provider error"
+    );
+
     return undefined;
   }
 }
@@ -131,13 +111,13 @@ router.post(
       );
     }
 
-    const localAnswer = getLocalAnswer(question);
     const aiAnswer = await getAIAnswer(question);
+    const localAnswer = getLocalAnswer(question);
 
     const answer =
       aiAnswer ||
       localAnswer ||
-      "I can help with general information about blood donation eligibility, preparation, the donation process, and aftercare. Could you ask your question in one of those areas?";
+      "I can help with general information about blood donation eligibility, preparation, the donation process, blood groups, and aftercare. Could you ask your question in one of those areas?";
 
     res.json({
       answer: `${answer}\n\n${DISCLAIMER}`,
